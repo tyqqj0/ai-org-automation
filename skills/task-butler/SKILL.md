@@ -42,7 +42,11 @@ Given a Feishu meeting minutes **docx** URL and a **template Base/table** URL, r
    - Do **NOT** require emitting receipts as standalone messages mid-run.
    - Each receipt item:
      - `{"tool":"...","ok":true,"key":"..."}` or `{"tool":"...","ok":false,"error":"..."}`
-5) **Verify is mandatory**: Every record_id written must be read back and verified: primary field non-empty.
+5) **Verify is mandatory**:
+   - Every record_id written must be read back and verified.
+   - Hard check: primary field non-empty.
+   - Soft check (for usability): at least these fields should be non-empty after write:
+     - `任务情况总结`, `进展`, `最新进展记录`, `任务执行人` (text)
 6) **Time-box**: If no tool call occurs for 90 seconds → HARD_FAIL `E_NO_TOOL_CALL`.
 
 ### Completion criteria (`execute`)
@@ -111,14 +115,37 @@ Return JSON with `status: "HARD_FAIL"`, `code`, `step`, `reason`, `next_action`,
 
 If strict type creation fails, record to `downgraded_fields[]` and fall back to Text for that field.
 
-### WRITE (fill placeholder rows first)
+**Practical downgrade (to avoid empty columns):**
+- For the template field `任务执行人` (User), ALWAYS create it as **Text** in the new Base for now, and write the extracted `owner_text` directly. Record this as a downgrade so it is explainable.
+
+
+### WRITE (fill placeholder rows first; SERIAL, fixed payload)
 - Call `feishu_bitable_list_records(new_app_token, new_table_id, page_size=50)`.
 - Detect placeholder rows: records whose known fields are all null/empty.
-- For each action item:
-  - If placeholder exists → `feishu_bitable_update_record(record_id, ...)`
-  - Else → `feishu_bitable_create_record(fields=...)`
-- Always set the detected primary field value to `title`.
+
+**Write strategy**
+- Must be **SERIAL** writes (no parallel update/create).
+- Use a fixed payload shape. Never call update/create without `fields`.
+
+**Fields to write (v2 practical)**
+- Primary (`<detected_primary>`) = `title`
+- `任务情况总结` = short summary (e.g., title + optional context)
+- `进展` = default `待开始`
+- `最新进展记录` = `evidence` (original bullet/sentence)
+- `任务执行人` (Text) = `owner_text` (can be empty)
+- Optionally write dates if explicitly present; otherwise leave empty.
+
+**Tool call templates**
+- Update placeholder row:
+  - `feishu_bitable_update_record(app_token, table_id, record_id, fields=<object>)`
+- Create new row:
+  - `feishu_bitable_create_record(app_token, table_id, fields=<object>)`
+
+For each action item:
+- If placeholder exists → update it.
+- Else → create a new record.
 - Track every resulting record_id.
+
 
 ### VERIFY
 - For each record_id, call `feishu_bitable_get_record`.
