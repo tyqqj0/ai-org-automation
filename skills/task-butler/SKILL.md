@@ -87,13 +87,22 @@ Return JSON with `status: "HARD_FAIL"`, `code`, `step`, `reason`, `next_action`,
 - List new table fields: `feishu_bitable_list_fields(new_app_token, new_table_id)`.
 - Identify primary field in the new table (`is_primary=true`).
 
-**Field alignment strategy**
-- Prefer to create a minimal aligned set (matching the official task-management template):
-  - Primary text field (template primary)
-  - User field (single)
-  - DateTime field
-  - SingleSelect fields (must match option names)
-  - Formula fields may be skipped (optional) but must be reported as skipped
+**Field alignment strategy (A: template-driven, deterministic)**
+- Treat the template table schema as the *single source of truth*.
+- You MUST:
+  1) Read template fields via `feishu_bitable_list_fields(template_app_token, template_table_id)`.
+  2) Read new table fields via `feishu_bitable_list_fields(new_app_token, new_table_id)`.
+  3) For each template field (excluding the template primary field):
+     - If a same-name field already exists in the new table → do nothing.
+     - Else → create it in the new table using the template field's `field_type` (best-effort).
+  4) After creation, list new table fields again and build a final `field_mapping`.
+
+- **Primary field rule**: never create/rename the primary field. Always detect the new table primary field (`is_primary=true`) and map `title` to it.
+
+- **Unsupported/partial properties**: tool-level create_field may not support copying options/multiple/formula.
+  - Still create the field by type when possible.
+  - Record any mismatch or missing properties to `downgraded_fields[]` / `skipped_fields[]`.
+
 
 **Type strictness**
 - DateTime: if unknown/unparsable → write empty.
