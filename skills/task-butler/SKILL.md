@@ -1,107 +1,136 @@
 ---
 name: task-butler
-description: Convert Feishu meeting minutes (docx) into structured action items and write them into a newly created Feishu Bitable (Base). Use when asked to build a “meeting todo to bitable” workflow, create a fresh Base each run, align fields to a reference template, and report created Base link + record_ids + field mapping + failures.
+description: Convert Feishu meeting minutes (docx) into structured action items and write them into a newly created Feishu Bitable (Base). Use when asked to build a “meeting todo to bitable” workflow, create a fresh Base each run, align fields to a reference template, fill placeholder empty rows, and produce a verifiable report with tool-returned base url/app_token/table_id/record_ids.
 ---
 
 # Task Butler (任务管家)
 
 ## Goal
-Given a Feishu meeting minutes **docx** link and a **reference Base/table** link, create a **new** Feishu Bitable Base (timestamped name), align fields, extract action items, write them as records, then report the result.
+Given a Feishu meeting minutes **docx** URL and a **template Base/table** URL, run an end-to-end pipeline:
+1) read docx → 2) extract TODOs → 3) create a brand-new Base → 4) align fields → 5) write records (fill placeholder rows first) → 6) read-back verify → 7) output a verifiable result.
 
-## Inputs (ask if missing)
-- Meeting minutes docx URL (e.g. `https://.../docx/<DOC_TOKEN>`)
-- Reference Base/table URL (the “template” to align field names/types) (e.g. `https://.../base/<APP_TOKEN>?table=<TABLE_ID>`)
-- Optional: extraction mode:
-  - `todo_section_only` (default) – only extract from the “待办” section
-  - `full_doc` – infer todos from full text
+## Inputs
+- `docx_url` (required)
+- `template_base_url` (required)
+- `mode` (optional):
+  - `execute` (default): must create Base + write records
+  - `analyze-only`: only extract TODOs, no writes
+- `extract_scope` (optional): `todo_section_only` (default) | `full_doc`
+- `min_records` (optional): default 3
 
-## Output (always)
-- New Base URL
-- Record IDs created
-- Field mapping (extracted schema → actual Base fields)
-- Failures/risks (e.g. missing fields, type mismatch, empty placeholder rows)
-
-## Procedure (tool-first, deterministic)
-
-### Hard constraints (must follow)
-- **Never fabricate**: Never output app_token/table_id/record_id/URLs unless they came from a tool response in *this run*. If missing, report failure.
-- **Always self-verify**: After writing, read back the created records (list/get) and confirm the primary field is non-empty.
-- **Domain correctness**: When reporting Base URL, prefer the workspace tenant domain (e.g. `https://nxwu5gzs9f9.feishu.cn/base/<app_token>`). Do not switch to `www.feishu.cn` unless the tool returned it.
-
-### Step 1) Read meeting minutes
-1. Parse `doc_token` from the docx URL.
-2. Use `feishu_doc(action="read", doc_token=...)` to get plain text.
-3. Locate the “待办” section:
-   - Prefer explicit heading `待办` and its bullet/todo list.
-   - If not found and mode is `todo_section_only`, return with a failure note.
-
-### Step 2) Extract action items (minimal schema)
-Extract a list of items with fields:
-- `title` (string, required)
-- `owner_text` (string, optional)
-- `due_text` (string, optional)
-- `source_meeting` (string; use doc title if available)
-- `meeting_date_text` (string; parse from doc header if available)
-- `evidence` (string; copy the original sentence/bullet)
-
-Rules:
-- Only create an item if it contains a concrete action.
-- If multiple owners, keep as a single string joined by `;`.
-
-### Step 3) Create a brand-new Base (timestamped)
-1. Build name: `任务管家-会议待办-YYYYMMDD-HHmm` (Asia/Shanghai).
-2. Use `feishu_bitable_create_app(name=...)`.
-3. Keep returned `app_token` + `table_id`.
-4. Record the tool-returned `url` and use it for reporting.
-
-### Step 4) Align fields to the reference template
-1. Parse template Base/table via `feishu_bitable_get_meta(url=...)`.
-2. Get template fields with `feishu_bitable_list_fields(app_token, table_id)`.
-3. Create fields in the new table to match template, as much as possible.
-
-**Important reliability rule:** Do NOT assume field names.
-- Always retrieve new table fields via `feishu_bitable_list_fields`.
-- Identify primary field by `is_primary=true`.
-
-Field strategy:
-- **v1 (smoke test / max compatibility)**: create **text fields**.
-- **v2 (strict / align official template)**: align to the official template Base fields and types.
-
-For v2, read `references/template-fields.md` and implement:
-- Create fields matching the template (User/DateTime/SingleSelect/Formula). Prefer reusing template field names.
-- Write only type-compatible values:
-  - DateTime: write empty when unknown (do NOT write placeholder strings).
-  - User: only write when you can confidently map to a Feishu user; otherwise leave empty and put the text into `任务情况总结` or `最新进展记录`.
-  - SingleSelect: must match option names exactly; otherwise choose a safe default (e.g. `待开始`).
-
-### Step 5) Write records (fill placeholder empty rows first)
-New Bases may contain placeholder empty rows. Since deletion may be unavailable, **fill empty rows by updating them**.
-
-1. List existing records in the new table via `feishu_bitable_list_records`.
-2. Identify placeholder records where all visible fields are null/empty.
-3. For each action item:
-   - If an empty placeholder record exists, use `feishu_bitable_update_record(record_id, fields=...)` to fill it.
-   - Otherwise, use `feishu_bitable_create_record(fields=...)`.
-
-Fields payload rules:
-- Always set the detected **primary field** to `title`.
-- Also set the template-equivalent fields you created.
-
-### Step 6) Self-verify (mandatory)
-- For every record_id written/updated, call `feishu_bitable_get_record` (or list and locate) and verify:
-  - primary field is non-empty
-  - title field matches expected title
-- If any verification fails, report failure with the offending record_id.
-
-### Step 7) Report (fixed format)
-Return:
-- New Base URL (tool-returned or tenant-domain constructed from app_token)
+## Output (must be verifiable)
+- Base URL (must be tool-returned or tenant-domain constructed from tool-returned app_token)
 - app_token + table_id
-- Record IDs list (only real IDs from tool results)
-- Field mapping used
-- Any failures/risks encountered
+- record_id list
+- placeholder rows found/filled
+- field mapping (+ downgraded fields if any)
+- failures (if any)
 
-## Known pitfalls & required mitigations
-- Placeholder empty rows: fill via update_record; never silently ignore.
-- Primary field name is not stable across Bases; always detect `is_primary`.
-- DateTime/User/SingleSelect are strict types; never write placeholder strings into typed fields.
+---
+
+## Minimal end-to-end execution spec (hard constraints)
+
+### State machine
+`INIT -> READ_DOC -> EXTRACT -> CREATE_BASE -> ALIGN_FIELDS -> WRITE -> VERIFY -> REPORT`
+
+### Hard rules (violate = HARD_FAIL)
+1) **No-stalling**: In `execute` mode, within 2 assistant messages you must perform the first Feishu tool call.
+2) **No fabrication**: Never output any `app_token/table_id/record_id/url` unless it came from a tool response in *this run*.
+3) **Write is mandatory** (`execute`): At least 1 successful write (create/update record) must occur.
+4) **Tool receipt required**: After each tool call, emit a single-line receipt:
+   - `TOOL_OK name=<tool_name> key=<doc_token|app_token|table_id|record_id>`
+   - If tool errors: `TOOL_ERR name=<tool_name> error=<brief>`
+5) **No state advance without receipt**: Do not enter the next state unless the previous tool call produced a TOOL_OK receipt.
+6) **Verify is mandatory**: Every record_id written must be read back (get_record or list+locate) and verified: primary field non-empty.
+7) **Time-box**: If no tool call occurs for 90 seconds → HARD_FAIL `E_NO_TOOL_CALL`.
+
+### Completion criteria (`execute`)
+You may declare success only if all are true:
+- Base created (app_token)
+- target table_id known
+- >= `min_records` records written/filled AND verified
+
+### Failure output format (must be structured)
+Return a JSON with `status: "HARD_FAIL"`, `code`, `step`, `reason`, `next_action`.
+
+---
+
+## Procedure (execute mode)
+
+### INIT
+- Validate inputs.
+
+### READ_DOC
+- Parse doc_token from docx_url.
+- Call `feishu_doc(action="read", doc_token=...)`.
+- Emit `TOOL_OK name=feishu_doc.read key=<doc_token>`.
+
+### EXTRACT
+- Prefer extracting only from the “待办” section.
+- Build a list of items (at least `min_records` if possible):
+  - `title` (required)
+  - `owner_text` (optional)
+  - `due_text` (optional)
+  - `evidence` (required)
+  - `source_meeting` (doc title)
+  - `meeting_date_text` (best-effort)
+
+### CREATE_BASE
+- Name: `任务管家-会议待办-YYYYMMDD-HHmm` (Asia/Shanghai).
+- Call `feishu_bitable_create_app(name=...)`.
+- Emit `TOOL_OK name=feishu_bitable_create_app key=<app_token>`.
+
+### ALIGN_FIELDS (v2 strict by default)
+- Parse template meta: `feishu_bitable_get_meta(url=template_base_url)`.
+- List template fields: `feishu_bitable_list_fields(template_app_token, template_table_id)`.
+- List new table fields: `feishu_bitable_list_fields(new_app_token, new_table_id)`.
+- Identify primary field in the new table (`is_primary=true`).
+
+**Field alignment strategy**
+- Prefer to create a minimal aligned set (matching the official task-management template):
+  - Primary text field (template primary)
+  - User field (single)
+  - DateTime field
+  - SingleSelect fields (must match option names)
+  - Formula fields may be skipped (optional) but must be reported as skipped
+
+**Type strictness**
+- DateTime: if unknown/unparsable → write empty.
+- User: only write if can map to a valid Feishu user id; otherwise empty + note.
+- SingleSelect: only write valid option names; otherwise choose safest default.
+
+If strict type creation fails, record to `downgraded_fields[]` and fall back to Text for that field.
+
+### WRITE (fill placeholder rows first)
+- Call `feishu_bitable_list_records(new_app_token, new_table_id, page_size=50)`.
+- Detect placeholder rows: records whose known fields are all null/empty.
+- For each action item:
+  - If placeholder exists → `feishu_bitable_update_record(record_id, ...)`
+  - Else → `feishu_bitable_create_record(fields=...)`
+- Always set the detected primary field value to `title`.
+- Track every resulting record_id.
+
+### VERIFY
+- For each record_id, call `feishu_bitable_get_record`.
+- Verify primary field is non-empty.
+
+### REPORT (must be JSON only)
+Output exactly one JSON object:
+
+```json
+{
+  "status": "OK",
+  "base": {"url": "...", "app_token": "...", "table_id": "..."},
+  "placeholder": {"found": 0, "filled": 0},
+  "record_ids": ["..."],
+  "verify": [{"record_id":"...","primary":"..."}],
+  "field_mapping": {"title":"<primary>", "owner":"...", "due":"...", "status":"..."},
+  "downgraded_fields": [],
+  "skipped_fields": [],
+  "failures": []
+}
+```
+
+## Notes
+- Placeholder empty rows are expected in new Bases; deletion may be unavailable. Filling via update_record is the preferred fix.
+- Prefer tenant domain links returned by tools (often `https://nxwu5gzs9f9.feishu.cn/base/<app_token>`).
